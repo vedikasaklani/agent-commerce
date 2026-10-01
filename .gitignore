@@ -217,3 +217,8 @@ __marimo__/
 .streamlit/secrets.toml
 
 backup.dump
+# local handoff / assistant notes
+HANDOFF.md
+CLAUDE.md
+CLAUDE.local.md
+backup.dump

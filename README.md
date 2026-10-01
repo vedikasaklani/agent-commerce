@@ -1,5 +1,4 @@
 # Agent Commerce 
-(recent readme changes and stdio server addition are being made to test my gitapp.)
 ### An e-commerce backend built for both humans and AI agents.
 
 Traditional E-commerce APIs are designed for applications.
@@ -677,4 +676,3 @@ Authentication           → Security / WorkOS
 ```
 
 Keep business logic centralized in the backend and expose it to new interfaces rather than duplicating it.
-#This repo is being recently edited, as I am testing another project on it. 
