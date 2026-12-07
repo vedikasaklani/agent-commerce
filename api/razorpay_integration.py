@@ -232,12 +232,17 @@ def verify_order_payment(
     order = (
         db.query(db_mdl.Order)
         .filter(db_mdl.Order.id == id, db_mdl.Order.user_id == user.id)
+        .with_for_update()
         .first()
     )
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found")
     if order.status == db_mdl.OrderStatus.PAID:
         return {"status": "paid", "order_id": order.id, "payment_id": order.razorpay_payment_id}
+    if order.status in (db_mdl.OrderStatus.FAILED, db_mdl.OrderStatus.CANCELLED):
+        raise HTTPException(status_code=409, detail="Order is not awaiting payment")
+    if order.status != db_mdl.OrderStatus.PENDING:
+        raise HTTPException(status_code=409, detail="Order is not awaiting payment")
 
     razorpay_order_id = payload.get("razorpay_order_id")
     razorpay_payment_id = payload.get("razorpay_payment_id")
@@ -245,6 +250,8 @@ def verify_order_payment(
 
     if not all([razorpay_order_id, razorpay_payment_id, razorpay_signature]):
         raise HTTPException(status_code=400, detail="Payment verification payload is incomplete")
+    if razorpay_order_id != order.razorpay_order_id:
+        raise HTTPException(status_code=400, detail="Payment order does not match this order")
 
     try:
         client.utility.verify_payment_signature({

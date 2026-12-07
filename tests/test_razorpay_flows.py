@@ -191,6 +191,38 @@ def test_checkout_and_payment_verification_paths(monkeypatch):
     assert verified["razorpay_payment_id"] == "pay_test_123"
     assert order.status == models.OrderStatus.PAID
 
+    replay = payments.verify_order_payment(order.id, {
+        "razorpay_order_id": order.razorpay_order_id,
+        "razorpay_payment_id": "pay_test_123",
+        "razorpay_signature": "valid-signature",
+    }, db, user)
+    assert replay == {"status": "paid", "order_id": order.id, "payment_id": "pay_test_123"}
+
+
+def test_verification_rejects_a_valid_signature_for_another_order(monkeypatch):
+    """Reject a signature bound to a different Razorpay order."""
+    user, order = make_user(), make_order()
+    db = Db(query_result=order)
+    monkeypatch.setattr(payments.client.utility, "verify_payment_signature", lambda payload: None)
+    with pytest.raises(HTTPException) as exc:
+        payments.verify_order_payment(order.id, {
+            "razorpay_order_id": "order_for_a_different_order",
+            "razorpay_payment_id": "pay_test_123",
+            "razorpay_signature": "valid-signature",
+        }, db, user)
+    assert exc.value.status_code == 400
+    assert order.status == models.OrderStatus.PENDING
+    assert order.razorpay_payment_id is None
+
+
+@pytest.mark.parametrize("status", [models.OrderStatus.FAILED, models.OrderStatus.CANCELLED])
+def test_verification_rejects_terminal_unpaid_orders(status):
+    """Do not verify payment for failed or cancelled orders."""
+    user, order = make_user(), make_order(status=status)
+    with pytest.raises(HTTPException) as exc:
+        payments.verify_order_payment(order.id, {}, Db(query_result=order), user)
+    assert exc.value.status_code == 409
+
 
 def test_payment_link_uses_mocked_razorpay_client(monkeypatch):
     """Verify hosted payment links use the expected order details."""
