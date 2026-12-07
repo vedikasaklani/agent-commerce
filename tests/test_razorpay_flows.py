@@ -39,6 +39,18 @@ class Query:
         """Return this query stub for lock clauses."""
         return self
 
+    def order_by(self, *args, **kwargs):
+        """Return this query stub for deterministic lock ordering."""
+        return self
+
+    def one(self):
+        """Return a configured row for lock-only queries."""
+        return self.result
+
+    def one_or_none(self):
+        """Return an optional configured row for lock-only queries."""
+        return self.result
+
     def first(self):
         """Return the configured first result."""
         return self.result

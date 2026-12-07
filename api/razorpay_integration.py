@@ -46,11 +46,13 @@ def amount_to_paise(amount: Decimal | float) -> int:
 
 def create_order(db: Session, user: User, cart: db_mdl.Cart, initiated_by: Literal["user", "agent"]):
     """Create a Razorpay order from the user's current cart."""
+    db.query(db_mdl.Cart).filter(db_mdl.Cart.id == cart.id).with_for_update().one()
     query = (
         db.query(db_mdl.CartItem)
         .join(db_mdl.CartItem.product)
         .options(contains_eager(db_mdl.CartItem.product))
         .filter(db_mdl.CartItem.cart_id == cart.id)
+        .order_by(Product.pid)
         .with_for_update(of=db_mdl.Product)
     )
     cart_items = query.all()
