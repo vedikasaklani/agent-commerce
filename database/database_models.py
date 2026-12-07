@@ -164,3 +164,10 @@ class Review(Base):
 
     product = relationship("Product")
     user = relationship("User")
+
+
+class ProcessedWebhookEvent(Base):
+    """A Razorpay webhook event that has already been applied."""
+    __tablename__ = "processed_webhook_events"
+
+    event_id = Column(String, primary_key=True)
