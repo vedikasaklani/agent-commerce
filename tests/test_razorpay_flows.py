@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -67,14 +68,18 @@ class Query:
 class Db:
     """Minimal database-session stub used by the payment tests."""
 
-    def __init__(self, query_result=None, query_results=None):
+    def __init__(self, query_result=None, query_results=None, product=None, commit_fail_at=None):
         """Initialize query results and transaction counters."""
         self.query_result, self.query_results = query_result, query_results
         self.added, self.deleted = [], []
         self.commits = self.rollbacks = self.flushes = 0
+        self.product = product
+        self.commit_fail_at = commit_fail_at
 
     def query(self, *args):
         """Return a query stub."""
+        if args and args[0] is models.Product:
+            return Query(self.product)
         return Query(self.query_result, self.query_results)
 
     def add(self, value):
@@ -88,11 +93,14 @@ class Db:
     def flush(self):
         """Assign a deterministic identifier to the new object."""
         self.flushes += 1
-        self.added[-1].id = 42
+        if self.added:
+            self.added[-1].id = 42
 
     def commit(self):
         """Record a committed transaction."""
         self.commits += 1
+        if self.commits == self.commit_fail_at:
+            raise RuntimeError("database commit failed")
 
     def rollback(self):
         """Record a rolled-back transaction."""
@@ -144,17 +152,21 @@ def test_amount_is_converted_to_paise_without_float_truncation():
     assert payments.amount_to_paise(1.005) == 101
 
 
-def test_create_order_calls_razorpay_and_updates_inventory(monkeypatch):
-    """Verify order creation calls Razorpay and updates stock."""
+def test_create_order_commits_intent_before_razorpay_and_updates_inventory(monkeypatch):
+    """Commit the order and stock hold before contacting Razorpay."""
     user = make_user()
     product = SimpleNamespace(pid=1, pname="Notebook", stock=3, price=19.99)
     cart_item = SimpleNamespace(product=product, quantity=2)
     cart = SimpleNamespace(id=7)
-    db = Db(query_results=[cart_item])
+    db = Db(query_results=[cart_item], product=product)
     created = {}
 
-    def create(payload):
+    def create(payload, **options):
+        assert db.commits == 1
+        assert product.stock == 1
+        assert db.deleted == [cart_item]
         created.update(payload)
+        created.update(options)
         return {"id": "order_test_123", "status": "created"}
 
     monkeypatch.setattr(payments.client.order, "create", create)
@@ -165,20 +177,69 @@ def test_create_order_calls_razorpay_and_updates_inventory(monkeypatch):
     assert order.razorpay_order_id == "order_test_123"
     assert product.stock == 1
     assert db.deleted == [cart_item]
+    assert db.commits == 2
+    assert created["receipt"] == "order_42"
+    assert created["timeout"] == 10
 
 
-def test_agent_order_cap_and_provider_failure_do_not_commit(monkeypatch):
-    """Verify order limits and provider errors roll back safely."""
+def test_agent_order_cap_and_provider_failure_restores_stock(monkeypatch):
+    """Verify order limits and provider errors release the committed stock hold."""
     user, cart = make_user(), SimpleNamespace(id=7)
     expensive = SimpleNamespace(product=SimpleNamespace(pid=1, pname="TV", stock=1, price=10001), quantity=1)
     with pytest.raises(HTTPException, match="exceeds max allowed"):
         payments.create_order(Db(query_results=[expensive]), user, cart, initiated_by="agent")
 
-    db = Db(query_results=[SimpleNamespace(product=SimpleNamespace(pid=1, pname="Pen", stock=1, price=10), quantity=1)])
-    monkeypatch.setattr(payments.client.order, "create", lambda payload: (_ for _ in ()).throw(RuntimeError("down")))
+    product = SimpleNamespace(pid=1, pname="Pen", stock=1, price=10)
+    cart_item = SimpleNamespace(product=product, quantity=1)
+    db = Db(query_results=[cart_item], product=product)
+
+    def fail_provider(payload, **options):
+        assert db.commits == 1
+        assert product.stock == 0
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(payments.client.order, "create", fail_provider)
     with pytest.raises(HTTPException, match="payment provider"):
         payments.create_order(db, user, cart, initiated_by="user")
-    assert db.rollbacks == 1
+    order = db.added[0]
+    assert order.status == models.OrderStatus.FAILED
+    assert product.stock == 1
+    assert db.commits == 2
+    assert db.rollbacks == 0
+
+
+def test_second_commit_failure_logs_razorpay_order_id(monkeypatch, caplog):
+    """Log the external order ID when persisting PENDING fails."""
+    user, cart = make_user(), SimpleNamespace(id=7)
+    product = SimpleNamespace(pid=1, pname="Pen", stock=2, price=10)
+    cart_item = SimpleNamespace(product=product, quantity=1)
+    db = Db(query_results=[cart_item], commit_fail_at=2)
+    monkeypatch.setattr(
+        payments.client.order,
+        "create",
+        lambda payload, **options: {"id": "order_created_but_unpersisted", "status": "created"},
+    )
+    with pytest.raises(HTTPException) as exc:
+        payments.create_order(db, user, cart, initiated_by="user")
+    assert exc.value.status_code == 500
+    assert "order_created_but_unpersisted" in caplog.text
+
+
+def test_stale_created_order_reconciliation_releases_stock():
+    """A stale unsubmitted intent fails and releases its inventory hold."""
+    product = SimpleNamespace(pid=5, stock=1)
+    order = SimpleNamespace(
+        id=42,
+        status=models.OrderStatus.CREATED,
+        created_at=datetime.now() - timedelta(minutes=30),
+        items=[SimpleNamespace(product_id=5, quantity=2)],
+    )
+    db = Db(query_results=[order], product=product)
+
+    assert payments.reconcile_stale_created_orders(db) == 1
+    assert order.status == models.OrderStatus.FAILED
+    assert product.stock == 3
+    assert db.commits == 1
 
 
 def test_checkout_and_payment_verification_paths(monkeypatch):

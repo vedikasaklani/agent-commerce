@@ -2,6 +2,7 @@
 import logging
 import os
 import time
+from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal
 
@@ -42,6 +43,36 @@ logger = logging.getLogger(__name__)
 def amount_to_paise(amount: Decimal | float) -> int:
     """Convert an INR amount to paise without float truncation."""
     return int((Decimal(str(amount)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def reconcile_stale_created_orders(db: Session, older_than_minutes: int = 15) -> int:
+    """Fail stale order intents and release their reserved inventory."""
+    cutoff = datetime.now() - timedelta(minutes=older_than_minutes)
+    stale_orders = (
+        db.query(db_mdl.Order)
+        .filter(
+            db_mdl.Order.status == db_mdl.OrderStatus.CREATED,
+            db_mdl.Order.created_at < cutoff,
+        )
+        .with_for_update()
+        .all()
+    )
+    for order in stale_orders:
+        quantities = {}
+        for item in order.items:
+            quantities[item.product_id] = quantities.get(item.product_id, 0) + item.quantity
+        for product_id in sorted(quantities):
+            product = (
+                db.query(Product)
+                .filter(Product.pid == product_id)
+                .with_for_update()
+                .one_or_none()
+            )
+            if product is not None:
+                product.stock += quantities[product_id]
+        order.status = db_mdl.OrderStatus.FAILED
+    db.commit()
+    return len(stale_orders)
 
 
 def create_order(db: Session, user: User, cart: db_mdl.Cart, initiated_by: Literal["user", "agent"]):
@@ -93,19 +124,53 @@ def create_order(db: Session, user: User, cart: db_mdl.Cart, initiated_by: Liter
     order.items = order_items
     db.add(order)
 
-    # Get an ID for Razorpay's receipt without committing stock/cart changes.
+    # Commit the order intent and stock reservation before calling Razorpay.
     db.flush()
+    try:
+        for cart_item in cart_items:
+            cart_item.product.stock -= cart_item.quantity
+            db.delete(cart_item)
+        db.commit()
+        db.refresh(order)
+    except Exception:
+        db.rollback()
+        logger.exception(
+            "Failed to persist order intent (user_id=%s, cart_id=%s)",
+            user.id,
+            cart.id,
+        )
+        raise HTTPException(status_code=500, detail="Could not save the order")
+
     try:
         response = client.order.create({
             "amount": amount_to_paise(total),
             "currency": "INR",
             "receipt": f"order_{order.id}",
             "partial_payment": False,
-        })
+        }, timeout=10)
         if response.get("status") != "created":
             raise RuntimeError("Razorpay did not create the order")
     except Exception as exc:
-        db.rollback()
+        try:
+            order.status = db_mdl.OrderStatus.FAILED
+            quantities = {}
+            for item in order_items:
+                quantities[item.product_id] = quantities.get(item.product_id, 0) + item.quantity
+            for product_id in sorted(quantities):
+                product = (
+                    db.query(Product)
+                    .filter(Product.pid == product_id)
+                    .with_for_update()
+                    .one()
+                )
+                product.stock += quantities[product_id]
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "Failed to release stock after Razorpay order creation failed (order_id=%s)",
+                order.id,
+            )
         raise HTTPException(
             status_code=502,
             detail="Order could not be created with payment provider",
@@ -114,24 +179,21 @@ def create_order(db: Session, user: User, cart: db_mdl.Cart, initiated_by: Liter
     order.razorpay_order_id = response["id"]
     order.status = db_mdl.OrderStatus.PENDING
     try:
-        for cart_item in cart_items:
-            cart_item.product.stock -= cart_item.quantity
-            db.delete(cart_item)
-
         db.commit()
         db.refresh(order)
     except Exception:
+        order_id = order.id
+        razorpay_order_id = response.get("id")
         db.rollback()
         logger.exception(
-            "Failed to persist order after Razorpay order creation "
-            "(user_id=%s, cart_id=%s, razorpay_order_id=%s)",
-            user.id,
-            cart.id,
-            order.razorpay_order_id,
+            "Failed to persist Razorpay order id (order_id=%s, razorpay_order_id=%s)",
+            order_id,
+            razorpay_order_id,
         )
-        raise HTTPException(status_code=500, detail="Could not save the order")
+        raise HTTPException(status_code=500, detail="Could not save the payment order")
 
     return order
+
 
 @customer_router.post("/orders", response_model=OrderOut)
 def create_order_human(
